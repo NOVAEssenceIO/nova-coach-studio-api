@@ -222,6 +222,7 @@ app.post('/proxy/coach/post', async (req, res) => {
     if (image) fields.push({ key: 'image_url', value: image });
     const errs = await createMetaobject('village_post', fields);
     if (errs.length) return res.status(400).json({ error: errs.map(e => e.message).join('; ') });
+    notifyMentions(body, gid, authorName, 'circle');
     res.json({ ok: true, author_name: authorName });
   } catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
 });
@@ -282,6 +283,7 @@ app.post('/proxy/coach/comment', async (req, res) => {
       { key: 'created_at',  value: new Date().toISOString() }
     ]);
     if (errs.length) return res.status(400).json({ error: errs.map(e => e.message).join('; ') });
+    notifyMentions(body, gid, authorName, 'comment');
     res.json({ ok: true, author_name: authorName });
   } catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
 });
@@ -711,6 +713,7 @@ app.post('/proxy/coach/lesson-comment', async (req, res) => {
       { key: 'created_at',  value: new Date().toISOString() }
     ]);
     if (errs.length) return res.status(400).json({ error: errs.map(e => e.message).join('; ') });
+    notifyMentions(body, gid, authorName, 'lesson');
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
 });
@@ -1338,6 +1341,7 @@ app.post('/proxy/coach/room-chat-send', async (req, res) => {
       { key: 'author', value: gid }, { key: 'author_name', value: name },
       { key: 'text', value: text }, { key: 'created_at', value: m.created_at }
     ]).then(errs => { if (errs.length) console.error('[room_chat]', errs); }).catch(e => console.error('[room_chat]', e));
+    notifyMentions(text, gid, name, 'chat');
     res.json({ ok: true, message: chatOut(m, gid) });
   } catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
 });
@@ -1373,13 +1377,16 @@ app.post('/proxy/coach/room-prayer', async (req, res) => {
     const text = String(req.body.text ?? '').trim().slice(0, 300);
     if (!text) return res.status(400).json({ error: 'empty request' });
     const scope = req.body.scope === 'team' ? 'team' : 'village';
+    const anon = scope === 'village' && !!req.body.anon;
+    const authorName = await getCustomerName(gid);
     const errs = await createMetaobject('room_prayer', [
-      { key: 'author', value: gid }, { key: 'author_name', value: await getCustomerName(gid) },
+      { key: 'author', value: gid }, { key: 'author_name', value: authorName },
       { key: 'text', value: text }, { key: 'scope', value: scope },
-      { key: 'anon', value: scope === 'village' && req.body.anon ? 'true' : 'false' },
+      { key: 'anon', value: anon ? 'true' : 'false' },
       { key: 'created_at', value: new Date().toISOString() }
     ]);
     if (errs.length) return res.status(400).json({ error: errs.map(e => e.message).join('; ') });
+    if (scope === 'village') notifyMentions(text, gid, anon ? 'A Villager' : authorName, 'prayer');   // team requests stay private
     res.json({ ok: true, scope });
   } catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
 });
@@ -1409,6 +1416,117 @@ app.post('/proxy/coach/room-prayer-delete', async (req, res) => {
     const errs = j.data?.metaobjectDelete?.userErrors;
     if (errs?.length) return res.status(400).json({ error: errs.map(e => e.message).join('; ') });
     res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
+});
+
+// ==========================================================================
+//  @MENTIONS — metaobject `mention`
+//  all single line text: to (customer gid), from_name, source
+//  (circle|comment|lesson|chat|prayer), snippet, read (true|false), created_at
+//  Taggable = members (membership tags, minus hidden profiles) + coaches.
+// ==========================================================================
+const cleanName = s => String(s || '').replace(/[\r\n@]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+const drivePhoto = u => { const m = String(u || '').match(/drive\.google\.com\/(?:file\/d\/|open\?id=)([\w-]+)/); return m ? `https://lh3.googleusercontent.com/d/${m[1]}=w200` : String(u || ''); };
+let PEOPLE = null, PEOPLE_AT = 0;
+async function people() {
+  if (PEOPLE && Date.now() - PEOPLE_AT < 10 * 60e3) return PEOPLE;
+  const map = new Map(), prof = {}, hidden = new Set();
+  (await listMetaobjects('member_profile')).forEach(p => {
+    const id = p.fields.customer_id || String(p.fields.customer || '').split('/').pop();
+    if (!id) return;
+    prof[id] = p.fields;
+    if (String(p.fields.visible) === 'false') hidden.add(id);
+  });
+  const q = 'tag:Nourished_Membership OR tag:Empowered_Membership OR tag:Villager_Membership OR tag:Explorer_Membership OR tag:coach';
+  let cursor = null;
+  do {
+    const j = await admin(`query($q:String!, $after:String){ customers(first:250, query:$q, after:$after){
+        edges{ node{ id displayName firstName lastName } } pageInfo{ hasNextPage endCursor } } }`, { q, after: cursor });
+    const c = j.data?.customers; if (!c) break;
+    c.edges.forEach(({ node }) => {
+      const id = node.id.split('/').pop(); if (hidden.has(id)) return;
+      const pf = prof[id] || {};
+      map.set(id, { id, name: cleanName(pf.display_name) || cleanName(node.displayName) || cleanName([node.firstName, node.lastName].filter(Boolean).join(' ')), photo: drivePhoto(pf.photo_url), coach: false });
+    });
+    cursor = c.pageInfo.hasNextPage ? c.pageInfo.endCursor : null;
+  } while (cursor);
+  (await listMetaobjects('coach')).forEach(c => {
+    const id = c.fields.customer_id || String(c.fields.customer || '').split('/').pop(); if (!id) return;
+    const cur = map.get(id) || { id, name: '', photo: '' };
+    map.set(id, { id, name: cleanName(c.fields.name) || cur.name, photo: drivePhoto(c.fields.photo_url) || cur.photo, coach: true });
+  });
+  PEOPLE = [...map.values()].filter(p => p.name && p.name !== 'Villager').sort((a, b) => a.name.localeCompare(b.name));
+  PEOPLE_AT = Date.now();
+  return PEOPLE;
+}
+
+let MENTIONS = null, MENTIONS_AT = 0;
+async function allMentions() {
+  if (MENTIONS && Date.now() - MENTIONS_AT < 30e3) return MENTIONS;
+  MENTIONS = await listMetaobjects('mention'); MENTIONS_AT = Date.now();
+  return MENTIONS;
+}
+
+// Finds "@Full Name" tags in text and drops a mention row for each person. Fire-and-forget.
+async function notifyMentions(text, fromGid, fromName, source) {
+  try {
+    if (!text || text.indexOf('@') < 0) return;
+    const me = String(fromGid).split('/').pop();
+    let scan = String(text).toLowerCase();
+    const hit = new Set();
+    for (const p of (await people()).slice().sort((a, b) => b.name.length - a.name.length)) {
+      const tag = '@' + p.name.toLowerCase();
+      const parts = scan.split(tag);
+      if (parts.length < 2 || !parts.slice(1).some(rest => !/^[a-z0-9]/i.test(rest))) continue;
+      scan = parts.join(' ');
+      if (p.id !== me) hit.add(p.id);
+      if (hit.size >= 10) break;
+    }
+    if (!hit.size) return;
+    const snippet = String(text).replace(/\s+/g, ' ').trim().slice(0, 160);
+    const now = new Date().toISOString();
+    for (const id of hit) {
+      const fields = [
+        { key: 'to', value: `gid://shopify/Customer/${id}` }, { key: 'from_name', value: fromName || 'A Villager' },
+        { key: 'source', value: source }, { key: 'snippet', value: snippet || ' ' },
+        { key: 'read', value: 'false' }, { key: 'created_at', value: now }
+      ];
+      const errs = await createMetaobject('mention', fields);
+      if (errs.length) console.error('[mention]', errs);
+    }
+    MENTIONS = null;
+  } catch (e) { console.error('[mention]', e); }
+}
+
+app.get('/proxy/coach/people', async (req, res) => {
+  if (!verifyProxy(req.query)) return res.status(401).json({ error: 'bad signature' });
+  if (!req.query.logged_in_customer_id) return res.status(401).json({ error: 'not logged in' });
+  try { res.json({ ok: true, people: await people() }); }
+  catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
+});
+
+app.get('/proxy/coach/mentions', async (req, res) => {
+  if (!verifyProxy(req.query)) return res.status(401).json({ error: 'bad signature' });
+  const cid = req.query.logged_in_customer_id;
+  if (!cid) return res.status(401).json({ error: 'not logged in' });
+  const me = `gid://shopify/Customer/${cid}`;
+  try {
+    const mine = (await allMentions()).filter(m => m.fields.to === me)
+      .sort((a, b) => String(b.fields.created_at || '').localeCompare(String(a.fields.created_at || '')));
+    res.json({ ok: true, unread: mine.filter(m => m.fields.read !== 'true').length, items: mine.slice(0, 30).map(m => ({
+      id: m.id, from: m.fields.from_name || 'A Villager', source: m.fields.source || '',
+      snippet: (m.fields.snippet || '').trim(), created_at: m.fields.created_at || '', read: m.fields.read === 'true' })) });
+  } catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
+});
+
+// ---- POST /proxy/coach/mentions-read  { ids?: [...] }  (no ids = all)
+app.post('/proxy/coach/mentions-read', async (req, res) => {
+  const gid = guard(req, res); if (!gid) return;
+  try {
+    const ids = Array.isArray(req.body.ids) ? req.body.ids.map(String) : null;
+    const todo = (await allMentions()).filter(m => m.fields.to === gid && m.fields.read !== 'true' && (!ids || ids.includes(m.id)));
+    for (const m of todo) { await updateMetaobject(m.id, [{ key: 'read', value: 'true' }]); m.fields.read = 'true'; }
+    res.json({ ok: true, marked: todo.length });
   } catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
 });
 
