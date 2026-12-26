@@ -1299,20 +1299,32 @@ app.post('/proxy/coach/room-note-delete', async (req, res) => {
 //  LIVING ROOM CHAT — served from memory (fast polling), saved to room_chat
 //  room_chat fields: author, author_name, created_at (single line), text (multi-line)
 // ==========================================================================
-let CHAT = [], CHAT_DAY = '', CHAT_LOADED = false;
-async function chatToday() {
-  const since = nyMidnightISO();
-  if (CHAT_DAY !== since) { CHAT = CHAT.filter(m => m.created_at >= since); CHAT_DAY = since; }
-  if (!CHAT_LOADED) {
-    CHAT_LOADED = true;
-    try {
-      const have = new Set(CHAT.map(m => m.id));
-      (await listMetaobjects('room_chat')).filter(n => String(n.fields.created_at || '') >= since).forEach(n => {
-        if (!have.has(n.id)) CHAT.push({ id: n.id, author: n.fields.author, name: n.fields.author_name || 'Villager', text: n.fields.text || '', created_at: n.fields.created_at });
+const CHAT_DAYS = 7;                  // today plus the six days before it
+const CHAT_MAX = 1000;                // most messages held in memory
+const CHAT_SEND = 300;                // most messages sent to a page at once
+let CHAT = [], CHAT_LOADING = null;
+const chatSince = () => new Date(Date.parse(nyMidnightISO()) - (CHAT_DAYS - 1) * 864e5).toISOString();
+async function chatWeek() {
+  // Everyone who arrives while the history is loading waits for the same load.
+  if (!CHAT_LOADING) {
+    CHAT_LOADING = (async () => {
+      const since = chatSince(), key = m => m.author + '|' + m.created_at;
+      const rows = await listMetaobjects('room_chat');
+      // Nothing back can also mean Shopify was busy, so look again in a minute.
+      if (!rows.length) setTimeout(() => { CHAT_LOADING = null; }, 60e3).unref();
+      const saved = rows.filter(n => String(n.fields.created_at || '') >= since);
+      const have = new Set(CHAT.map(key));
+      saved.forEach(n => {
+        const m = { id: n.id, author: n.fields.author, name: n.fields.author_name || 'Villager', text: n.fields.text || '', created_at: n.fields.created_at };
+        if (!have.has(key(m))) CHAT.push(m);
       });
       CHAT.sort((a, b) => a.created_at.localeCompare(b.created_at));
-    } catch (e) { CHAT_LOADED = false; console.error('[room-chat load]', e); }
+      CHAT = CHAT.slice(-CHAT_MAX);
+    })().catch(e => { CHAT_LOADING = null; console.error('[room-chat load]', e); });
   }
+  await CHAT_LOADING;
+  const since = chatSince();
+  if (CHAT.length && CHAT[0].created_at < since) CHAT = CHAT.filter(m => m.created_at >= since);
   return CHAT;
 }
 const chatOut = (m, me) => ({ id: m.id, name: m.name, text: m.text, created_at: m.created_at, mine: !!me && m.author === me });
@@ -1323,7 +1335,7 @@ app.get('/proxy/coach/room-chat', async (req, res) => {
   if (!me) return res.status(401).json({ error: 'not logged in' });
   try {
     const after = String(req.query.after || '');
-    const list = (await chatToday()).filter(m => !after || m.created_at > after).slice(-150);
+    const list = (await chatWeek()).filter(m => !after || m.created_at > after).slice(-CHAT_SEND);
     res.json({ ok: true, messages: list.map(m => chatOut(m, me)) });
   } catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
 });
@@ -1333,10 +1345,10 @@ app.post('/proxy/coach/room-chat-send', async (req, res) => {
   try {
     const text = String(req.body.text ?? '').trim().slice(0, 500);
     if (!text) return res.status(400).json({ error: 'empty message' });
-    await chatToday();
+    await chatWeek();
     const name = ROOM.get(gid)?.name || await getCustomerName(gid);
     const m = { id: 'c' + Date.now() + Math.random().toString(36).slice(2, 6), author: gid, name, text, created_at: new Date().toISOString() };
-    CHAT.push(m); if (CHAT.length > 400) CHAT = CHAT.slice(-400);
+    CHAT.push(m); if (CHAT.length > CHAT_MAX) CHAT = CHAT.slice(-CHAT_MAX);
     createMetaobject('room_chat', [
       { key: 'author', value: gid }, { key: 'author_name', value: name },
       { key: 'text', value: text }, { key: 'created_at', value: m.created_at }
