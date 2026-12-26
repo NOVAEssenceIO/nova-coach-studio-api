@@ -1589,6 +1589,178 @@ app.post('/proxy/coach/mentions-read', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: String(e.message || e) }); }
 });
 
+// ==========================================================================
+//  PRIVATE MESSAGES — one member and one coach — metaobject `private_message`
+//  member_name, member (customer id), coach (coach entry id, number only),
+//  sender (member|coach), text (multi-line), created_at, read (true|false)
+//  Rules, all checked here and never in the page:
+//   • a member only ever sees rows where member = her own customer id
+//   • a coach only ever sees rows for the coach profile linked to her account
+//   • one account per coach: the profile's `customer`, else its `customer_id`
+//   • coaches reply; they cannot start a conversation with someone new
+//   • storefront access to the table is off, and message text is never logged or emailed
+// ==========================================================================
+const PM_MAX = 2000, PM_TTL = 5 * 60e3, PM_GAP = 15 * 60e3;
+const bareId = v => String(v || '').trim().split('/').pop();
+const coachAccount = c => bareId(c.fields.customer) || bareId(c.fields.customer_id);
+const isMemberTag = t => /^(nourished|empowered|villager|explorer)_membership$/.test(t) || t.includes('explorer');
+let PM = [], PM_AT = 0, PM_LOADING = null, PM_COACHES = null, PM_COACHES_AT = 0;
+const _pmEmailed = new Map(), _pmRate = new Map();
+
+// Unlike listMetaobjects, a failed page is an error here, so nobody is shown an empty inbox by mistake.
+async function pmRows() {
+  const out = []; let after = null;
+  do {
+    const j = await admin(`query($after:String){ metaobjects(type:"private_message", first:250, after:$after){ nodes{ id fields{ key value } } pageInfo{ hasNextPage endCursor } } }`, { after });
+    const c = j.data?.metaobjects;
+    if (!c) throw new Error('could not load messages: ' + JSON.stringify(j.errors || 'no reply').slice(0, 300));
+    c.nodes.forEach(n => out.push({ id: n.id, fields: Object.fromEntries(n.fields.map(f => [f.key, f.value])) }));
+    after = c.pageInfo?.hasNextPage ? c.pageInfo.endCursor : null;
+  } while (after);
+  return out;
+}
+async function pmAll() {
+  if (Date.now() - PM_AT < PM_TTL) return PM;
+  if (!PM_LOADING) {
+    const began = Date.now();
+    PM_LOADING = pmRows().then(rows => {
+      const list = rows.map(r => ({ id: r.id, member: bareId(r.fields.member), member_name: r.fields.member_name || 'Villager', coach: bareId(r.fields.coach),
+        sender: r.fields.sender === 'coach' ? 'coach' : 'member', text: r.fields.text || '', created_at: r.fields.created_at || '', read: r.fields.read === 'true' }));
+      const have = new Set(list.map(m => m.id)), was = new Map(PM.map(m => [m.id, m]));
+      list.forEach(m => { if (was.get(m.id)?.read) m.read = true; });                                          // read a moment ago, still saving
+      PM.forEach(m => { if (!have.has(m.id) && Date.parse(m.created_at) > began - 60e3) list.push(m); });      // sent while this was loading
+      PM = list.sort((a, b) => a.created_at.localeCompare(b.created_at)); PM_AT = Date.now();
+    }).finally(() => { PM_LOADING = null; });
+  }
+  await PM_LOADING;
+  return PM;
+}
+async function pmCoaches() {
+  if (PM_COACHES && Date.now() - PM_COACHES_AT < 60e3) return PM_COACHES;
+  const rows = await listMetaobjects('coach');
+  if (!rows.length && PM_COACHES) return PM_COACHES;
+  PM_COACHES = rows.filter(c => cleanName(c.fields.name) && coachAccount(c)).map(c => ({ id: bareId(c.id), account: coachAccount(c),
+    name: cleanName(c.fields.name), title: c.fields.title || 'NOVA Wellness Coach', photo: drivePhoto(c.fields.photo_url) }));
+  PM_COACHES_AT = Date.now();
+  return PM_COACHES;
+}
+const pmOut = (m, as) => ({ id: m.id, text: m.text, created_at: m.created_at, mine: m.sender === as });
+function pmThreads(rows, as, keyOf) {
+  const map = new Map();
+  rows.forEach(m => {
+    const k = keyOf(m), t = map.get(k) || { with: k, unread: 0 };
+    t.last = m.text.replace(/\s+/g, ' ').slice(0, 90); t.last_mine = m.sender === as; t.at = m.created_at; t.member_name = m.member_name;
+    if (m.sender !== as && !m.read) t.unread++;
+    map.set(k, t);
+  });
+  return [...map.values()].sort((a, b) => b.at.localeCompare(a.at));
+}
+// Who is asking, which side they are on, and the one conversation they may touch.
+async function pmConversation(cid, as, other) {
+  const coaches = await pmCoaches(), withId = bareId(other);
+  if (!/^\d+$/.test(withId)) return { status: 400, error: 'Pick a conversation first.' };
+  if (as === 'coach') {
+    const mine = coaches.filter(c => c.account === cid).map(c => c.id);
+    if (!mine.length) return { status: 403, error: 'Coaches only.' };
+    const rows = (await pmAll()).filter(m => m.member === withId && mine.includes(m.coach));
+    if (!rows.length) return { status: 404, error: 'No conversation with this member yet.' };
+    const coach = coaches.find(c => c.id === rows[rows.length - 1].coach);
+    return { rows, coach, member: withId, member_name: rows[rows.length - 1].member_name, to: withId };
+  }
+  const coach = coaches.find(c => c.id === withId);
+  if (!coach) return { status: 404, error: 'This coach is not taking messages right now.' };
+  if (coach.account === cid) return { status: 400, error: 'This is your own coach profile.' };
+  return { rows: (await pmAll()).filter(m => m.member === cid && m.coach === withId), coach, member: cid, to: coach.account };
+}
+const pmFail = (res, e) => { console.error('[private message]', e?.message || e); res.status(500).json({ error: 'Something went wrong. Please try again.' }); };
+
+app.get('/proxy/coach/messages', async (req, res) => {
+  const gid = guard(req, res); if (!gid) return;
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    const cid = bareId(gid), coaches = await pmCoaches(), all = await pmAll();
+    const mine = coaches.filter(c => c.account === cid).map(c => c.id);
+    const asMember = pmThreads(all.filter(m => m.member === cid), 'member', m => m.coach).map(t => {
+      const c = coaches.find(x => x.id === t.with);
+      return { ...t, member_name: undefined, name: c?.name || 'Former coach', photo: c?.photo || '', closed: !c };
+    });
+    const asCoach = mine.length ? pmThreads(all.filter(m => mine.includes(m.coach)), 'coach', m => m.member).map(t => ({ ...t, member_name: undefined, name: t.member_name, photo: '' })) : [];
+    res.json({ ok: true, is_coach: mine.length > 0, member: asMember, coach: asCoach,
+      coaches: coaches.filter(c => c.account !== cid).map(({ id, name, title, photo }) => ({ id, name, title, photo })) });
+  } catch (e) { pmFail(res, e); }
+});
+
+app.get('/proxy/coach/messages-thread', async (req, res) => {
+  const gid = guard(req, res); if (!gid) return;
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    const as = req.query.as === 'coach' ? 'coach' : 'member';
+    const t = await pmConversation(bareId(gid), as, req.query.with);
+    if (t.error) return res.status(t.status).json({ error: t.error });
+    const fresh = t.rows.filter(m => m.sender !== as && !m.read);
+    fresh.forEach(m => { m.read = true; });
+    res.json({ ok: true, name: as === 'coach' ? t.member_name : t.coach.name, messages: t.rows.slice(-200).map(m => pmOut(m, as)) });
+    for (const m of fresh) await updateMetaobject(m.id, [{ key: 'read', value: 'true' }]).catch(e => console.error('[private message read]', e?.message || e));
+  } catch (e) { if (res.headersSent) console.error('[private message read]', e?.message || e); else pmFail(res, e); }
+});
+
+app.post('/proxy/coach/message-send', async (req, res) => {
+  const gid = guard(req, res); if (!gid) return;
+  try {
+    const cid = bareId(gid), as = req.body?.as === 'coach' ? 'coach' : 'member';
+    const text = String(req.body?.text ?? '').trim();
+    if (!text) return res.status(400).json({ error: 'Write a message first.' });
+    if (text.length > PM_MAX) return res.status(400).json({ error: `Please keep it under ${PM_MAX} characters.` });
+    const t = await pmConversation(cid, as, req.body?.with);
+    if (t.error) return res.status(t.status).json({ error: t.error });
+    if (as === 'member' && !(await getCustomerTags(gid)).some(x => isMemberTag(x) || x === 'coach')) return res.status(403).json({ error: 'Messages are for active Village members.' });
+    const recent = (_pmRate.get(cid) || []).filter(x => Date.now() - x < 60e3);
+    if (recent.length >= 15) return res.status(429).json({ error: 'That is a lot at once. Give it a minute.' });
+    _pmRate.set(cid, [...recent, Date.now()]);
+
+    let member_name = t.member_name;
+    if (as === 'member') member_name = cleanName((await findByCustomer('member_profile', gid))?.fields.display_name) || cleanName(await getCustomerName(gid)) || 'Villager';
+    const m = { member: t.member, member_name, coach: t.coach.id, sender: as, text, created_at: new Date().toISOString(), read: false };
+    const j = await admin(`mutation($fields:[MetaobjectFieldInput!]!){ metaobjectCreate(metaobject:{type:"private_message", fields:$fields}){ metaobject{ id } userErrors{ field message } } }`,
+      { fields: Object.entries(m).map(([key, value]) => ({ key, value: String(value) })) });
+    m.id = j.data?.metaobjectCreate?.metaobject?.id;
+    if (!m.id) throw new Error('not saved: ' + JSON.stringify(j.data?.metaobjectCreate?.userErrors || j.errors || 'no reply').slice(0, 300));
+    PM.push(m);
+    res.json({ ok: true, message: pmOut(m, as) });
+    emailPrivate(t.to, as === 'coach' ? t.coach.name : member_name, `${t.coach.id}:${t.member}:${as}`);
+  } catch (e) { pmFail(res, e); }
+});
+
+// Says who wrote and links to the Village. The message itself is never in the email.
+async function emailPrivate(id, fromName, key) {
+  if (!process.env.RESEND_API_KEY || !process.env.MENTION_FROM) return;
+  if (Date.now() - (_pmEmailed.get(key) || 0) < PM_GAP) return;
+  _pmEmailed.set(key, Date.now());
+  try {
+    const j = await admin(`query($id:ID!){ customer(id:$id){ firstName defaultEmailAddress{ emailAddress } } }`, { id: `gid://shopify/Customer/${id}` });
+    const to = j.data?.customer?.defaultEmailAddress?.emailAddress;
+    if (!to) throw new Error('no email address on file');
+    const first = cleanName(j.data.customer.firstName) || 'Villager', who = cleanName(fromName) || 'Someone';
+    const note = 'For your privacy, the message is only shown inside the Village. Please read and reply there, not by email.';
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.RESEND_API_KEY}` },
+      body: JSON.stringify({
+        from: process.env.MENTION_FROM, to, reply_to: MENTION_REPLY_TO,
+        subject: `${who} sent you a private message in the Village`,
+        text: [`Hi ${first},`, '', `${who} sent you a private message.`, '', `Read it in the Village: ${VILLAGE_URL}#messages`, '', note].join('\n'),
+        html: `<div style="background:#FBF2E8;padding:32px 16px;font-family:Jost,Arial,sans-serif;color:#333333"><div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;padding:32px">
+<p style="margin:0 0 16px;font-size:17px">Hi ${escHtml(first)},</p>
+<p style="margin:0 0 24px;font-size:17px;line-height:1.5"><strong>${escHtml(who)}</strong> sent you a private message.</p>
+<a href="${VILLAGE_URL}#messages" style="display:inline-block;background:#3E5A2C;color:#ffffff;text-decoration:none;padding:13px 24px;border-radius:999px;font-size:16px">Read it in the Village</a>
+<p style="margin:28px 0 0;font-size:13px;line-height:1.5;color:#666666">${note}</p>
+</div></div>`
+      })
+    });
+    if (!r.ok) throw new Error(`Resend ${r.status}: ${(await r.text()).slice(0, 300)}`);
+  } catch (e) { _pmEmailed.delete(key); console.error('[private message email]', e.message || e); }
+}
+
 // ---- health check ---------------------------------------------------------
 app.get('/', (_req, res) => res.send('NOVA Coach Studio API is running.'));
 
