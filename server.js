@@ -1597,7 +1597,9 @@ app.post('/proxy/coach/mentions-read', async (req, res) => {
 //   • a member only ever sees rows where member = her own customer id
 //   • a coach only ever sees rows for the coach profile linked to her account
 //   • one account per coach: the profile's `customer`, else its `customer_id`
-//   • coaches reply; they cannot start a conversation with someone new
+//   • a coach can start a conversation only with her own clients (client_assignment)
+//   • the founder (FOUNDER_CUSTOMER_ID on Render) can start one with any active member
+//   • a member can mute a coach (metaobject `message_mute`: member, coach, created_at)
 //   • storefront access to the table is off, and message text is never logged or emailed
 // ==========================================================================
 const PM_MAX = 2000, PM_TTL = 5 * 60e3, PM_GAP = 15 * 60e3;
@@ -1605,15 +1607,17 @@ const bareId = v => String(v || '').trim().split('/').pop();
 const coachAccount = c => bareId(c.fields.customer) || bareId(c.fields.customer_id);
 const isMemberTag = t => /^(nourished|empowered|villager|explorer)_membership$/.test(t) || t.includes('explorer');
 let PM = [], PM_AT = 0, PM_LOADING = null, PM_COACHES = null, PM_COACHES_AT = 0;
+let PM_MEMBERS = null, PM_MEMBERS_AT = 0, PM_MUTES = null, PM_MUTES_AT = 0;
+const isFounder = cid => !!process.env.FOUNDER_CUSTOMER_ID && cid === String(process.env.FOUNDER_CUSTOMER_ID).trim();
 const _pmEmailed = new Map(), _pmRate = new Map();
 
 // Unlike listMetaobjects, a failed page is an error here, so nobody is shown an empty inbox by mistake.
-async function pmRows() {
+async function pmRows(type = 'private_message') {
   const out = []; let after = null;
   do {
-    const j = await admin(`query($after:String){ metaobjects(type:"private_message", first:250, after:$after){ nodes{ id fields{ key value } } pageInfo{ hasNextPage endCursor } } }`, { after });
+    const j = await admin(`query($type:String!, $after:String){ metaobjects(type:$type, first:250, after:$after){ nodes{ id fields{ key value } } pageInfo{ hasNextPage endCursor } } }`, { type, after });
     const c = j.data?.metaobjects;
-    if (!c) throw new Error('could not load messages: ' + JSON.stringify(j.errors || 'no reply').slice(0, 300));
+    if (!c) throw new Error('could not load ' + type + ': ' + JSON.stringify(j.errors || 'no reply').slice(0, 300));
     c.nodes.forEach(n => out.push({ id: n.id, fields: Object.fromEntries(n.fields.map(f => [f.key, f.value])) }));
     after = c.pageInfo?.hasNextPage ? c.pageInfo.endCursor : null;
   } while (after);
@@ -1644,6 +1648,43 @@ async function pmCoaches() {
   PM_COACHES_AT = Date.now();
   return PM_COACHES;
 }
+// Active members (by membership tag), with the name they chose for the Village.
+async function pmMembers() {
+  if (PM_MEMBERS && Date.now() - PM_MEMBERS_AT < PM_TTL) return PM_MEMBERS;
+  const chosen = {}, out = []; let after = null;
+  (await listMetaobjects('member_profile')).forEach(p => { const id = bareId(p.fields.customer_id) || bareId(p.fields.customer); if (id) chosen[id] = cleanName(p.fields.display_name); });
+  do {
+    const j = await admin(`query($q:String!, $after:String){ customers(first:250, query:$q, after:$after){ nodes{ id displayName tags defaultEmailAddress{ emailAddress } } pageInfo{ hasNextPage endCursor } } }`,
+      { q: 'tag:Nourished_Membership OR tag:Empowered_Membership OR tag:Villager_Membership OR tag:Explorer_Membership', after });
+    const c = j.data?.customers;
+    if (!c) throw new Error('could not load members: ' + JSON.stringify(j.errors || 'no reply').slice(0, 300));
+    c.nodes.forEach(n => { const id = bareId(n.id); out.push({ id, name: chosen[id] || cleanName(n.displayName) || 'Villager', email: String(n.defaultEmailAddress?.emailAddress || '').toLowerCase() }); });
+    after = c.pageInfo?.hasNextPage ? c.pageInfo.endCursor : null;
+  } while (after);
+  PM_MEMBERS = out.sort((a, b) => a.name.localeCompare(b.name)); PM_MEMBERS_AT = Date.now();
+  return PM_MEMBERS;
+}
+// Client rows for these coach profiles, each joined to the member's account when she has an active one.
+async function pmClients(coachIds) {
+  const members = await pmMembers();
+  return (await pmRows('client_assignment')).filter(a => coachIds.includes(bareId(a.fields.coach)) && a.fields.status !== 'Paused').map(a => {
+    const id = bareId(a.fields.customer_id), email = String(a.fields.member_email || '').trim().toLowerCase();
+    return { row: a, account: members.find(m => id ? m.id === id : !!email && m.email === email) || null };
+  });
+}
+// The members this coach may write to first.
+async function pmReachable(cid, coachIds) {
+  if (isFounder(cid)) return (await pmMembers()).filter(m => m.id !== cid);
+  const seen = new Map();
+  (await pmClients(coachIds)).forEach(c => { if (c.account && c.account.id !== cid) seen.set(c.account.id, c.account); });
+  return [...seen.values()];
+}
+async function pmMutes() {
+  if (PM_MUTES && Date.now() - PM_MUTES_AT < PM_TTL) return PM_MUTES;
+  PM_MUTES = (await pmRows('message_mute')).map(r => ({ id: r.id, member: bareId(r.fields.member), coach: bareId(r.fields.coach) })); PM_MUTES_AT = Date.now();
+  return PM_MUTES;
+}
+const pmMuted = async (member, coach) => (await pmMutes()).some(x => x.member === member && x.coach === coach);
 const pmOut = (m, as) => ({ id: m.id, text: m.text, created_at: m.created_at, mine: m.sender === as });
 function pmThreads(rows, as, keyOf) {
   const map = new Map();
@@ -1663,7 +1704,11 @@ async function pmConversation(cid, as, other) {
     const mine = coaches.filter(c => c.account === cid).map(c => c.id);
     if (!mine.length) return { status: 403, error: 'Coaches only.' };
     const rows = (await pmAll()).filter(m => m.member === withId && mine.includes(m.coach));
-    if (!rows.length) return { status: 404, error: 'No conversation with this member yet.' };
+    if (!rows.length) {
+      const m = (await pmReachable(cid, mine)).find(x => x.id === withId);
+      if (!m) return { status: 404, error: 'You can start a conversation with your own clients. Other members can write to you first.' };
+      return { rows, coach: coaches.find(c => c.id === mine[0]), member: withId, member_name: m.name, to: withId };
+    }
     const coach = coaches.find(c => c.id === rows[rows.length - 1].coach);
     return { rows, coach, member: withId, member_name: rows[rows.length - 1].member_name, to: withId };
   }
@@ -1685,7 +1730,8 @@ app.get('/proxy/coach/messages', async (req, res) => {
       return { ...t, member_name: undefined, name: c?.name || 'Former coach', photo: c?.photo || '', closed: !c };
     });
     const asCoach = mine.length ? pmThreads(all.filter(m => mine.includes(m.coach)), 'coach', m => m.member).map(t => ({ ...t, member_name: undefined, name: t.member_name, photo: '' })) : [];
-    res.json({ ok: true, is_coach: mine.length > 0, member: asMember, coach: asCoach,
+    const reach = mine.length ? (await pmReachable(cid, mine)).map(({ id, name }) => ({ id, name })) : [];
+    res.json({ ok: true, is_coach: mine.length > 0, founder: mine.length > 0 && isFounder(cid), member: asMember, coach: asCoach, reach,
       coaches: coaches.filter(c => c.account !== cid).map(({ id, name, title, photo }) => ({ id, name, title, photo })) });
   } catch (e) { pmFail(res, e); }
 });
@@ -1699,7 +1745,7 @@ app.get('/proxy/coach/messages-thread', async (req, res) => {
     if (t.error) return res.status(t.status).json({ error: t.error });
     const fresh = t.rows.filter(m => m.sender !== as && !m.read);
     fresh.forEach(m => { m.read = true; });
-    res.json({ ok: true, name: as === 'coach' ? t.member_name : t.coach.name, messages: t.rows.slice(-200).map(m => pmOut(m, as)) });
+    res.json({ ok: true, name: as === 'coach' ? t.member_name : t.coach.name, muted: as === 'member' && await pmMuted(t.member, t.coach.id), messages: t.rows.slice(-200).map(m => pmOut(m, as)) });
     for (const m of fresh) await updateMetaobject(m.id, [{ key: 'read', value: 'true' }]).catch(e => console.error('[private message read]', e?.message || e));
   } catch (e) { if (res.headersSent) console.error('[private message read]', e?.message || e); else pmFail(res, e); }
 });
@@ -1714,6 +1760,7 @@ app.post('/proxy/coach/message-send', async (req, res) => {
     const t = await pmConversation(cid, as, req.body?.with);
     if (t.error) return res.status(t.status).json({ error: t.error });
     if (as === 'member' && !(await getCustomerTags(gid)).some(x => isMemberTag(x) || x === 'coach')) return res.status(403).json({ error: 'Messages are for active Village members.' });
+    if (await pmMuted(t.member, t.coach.id)) return res.status(403).json({ error: as === 'coach' ? 'This member is not taking private messages right now.' : 'You muted this coach. Unmute to write.' });
     const recent = (_pmRate.get(cid) || []).filter(x => Date.now() - x < 60e3);
     if (recent.length >= 15) return res.status(429).json({ error: 'That is a lot at once. Give it a minute.' });
     _pmRate.set(cid, [...recent, Date.now()]);
@@ -1728,6 +1775,44 @@ app.post('/proxy/coach/message-send', async (req, res) => {
     PM.push(m);
     res.json({ ok: true, message: pmOut(m, as) });
     emailPrivate(t.to, as === 'coach' ? t.coach.name : member_name, `${t.coach.id}:${t.member}:${as}`);
+  } catch (e) { pmFail(res, e); }
+});
+
+// ---- a member mutes or unmutes one coach  { with: coach id, mute: true|false }
+app.post('/proxy/coach/message-mute', async (req, res) => {
+  const gid = guard(req, res); if (!gid) return;
+  try {
+    const t = await pmConversation(bareId(gid), 'member', req.body?.with);
+    if (t.error) return res.status(t.status).json({ error: t.error });
+    const have = (await pmMutes()).filter(x => x.member === t.member && x.coach === t.coach.id);
+    if (req.body?.mute && !have.length) {
+      const j = await admin(`mutation($fields:[MetaobjectFieldInput!]!){ metaobjectCreate(metaobject:{type:"message_mute", fields:$fields}){ metaobject{ id } userErrors{ message } } }`,
+        { fields: [{ key: 'member', value: t.member }, { key: 'coach', value: t.coach.id }, { key: 'created_at', value: new Date().toISOString() }] });
+      const id = j.data?.metaobjectCreate?.metaobject?.id;
+      if (!id) throw new Error('mute not saved: ' + JSON.stringify(j.data?.metaobjectCreate?.userErrors || j.errors || 'no reply').slice(0, 300));
+      PM_MUTES.push({ id, member: t.member, coach: t.coach.id });
+    }
+    if (!req.body?.mute) for (const x of have) {
+      const j = await admin(`mutation($id:ID!){ metaobjectDelete(id:$id){ deletedId userErrors{ message } } }`, { id: x.id });
+      if (!j.data?.metaobjectDelete?.deletedId) throw new Error('unmute not saved');
+      PM_MUTES = PM_MUTES.filter(y => y.id !== x.id);
+    }
+    res.json({ ok: true, muted: !!req.body?.mute });
+  } catch (e) { pmFail(res, e); }
+});
+
+// ---- My Clients: only the rows matched to the signed-in coach's own profile
+app.get('/proxy/coach/my-clients', async (req, res) => {
+  const gid = guard(req, res); if (!gid) return;
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    const cid = bareId(gid), mine = (await pmCoaches()).filter(c => c.account === cid).map(c => c.id);
+    if (!mine.length) return res.json({ ok: true, is_coach: false, clients: [] });
+    const list = v => { try { const a = JSON.parse(v || '[]'); return Array.isArray(a) ? a.map(String) : []; } catch { return []; } };
+    res.json({ ok: true, is_coach: true, clients: (await pmClients(mine)).map(({ row: { fields: f }, account }) => ({
+      name: f.member_name || account?.name || 'Member', tier: f.member_tier || 'Member', photo: drivePhoto(f.member_photo), pillars: list(f.focus_pillars),
+      next: f.next_session || 'Not scheduled', since: f.member_since || '', note: f.note || '', booked: f.source === 'booking_link',
+      chat: account && account.id !== cid ? account.id : '', email: account ? '' : (f.member_email || '') })) });
   } catch (e) { pmFail(res, e); }
 });
 
