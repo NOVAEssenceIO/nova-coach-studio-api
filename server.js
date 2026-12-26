@@ -1467,6 +1467,52 @@ async function allMentions() {
   return MENTIONS;
 }
 
+// ---- Mention emails (Resend) ----------------------------------------------
+// Off until BOTH are set on Render:
+//   RESEND_API_KEY  the same key the intake alert uses
+//   MENTION_FROM    e.g. "The Village <village@novaessenceio.com>" (domain verified in Resend)
+// Optional: MENTION_REPLY_TO, VILLAGE_URL
+// A failed email never blocks the post or the in-portal mention.
+const VILLAGE_URL = process.env.VILLAGE_URL || 'https://novaessenceio.com/pages/tribe';
+const MENTION_REPLY_TO = process.env.MENTION_REPLY_TO || 'info@novaessenceio.com';
+const MENTION_GAP = 15 * 60e3;            // at most one email per person every 15 minutes
+const _mentionEmailed = new Map();        // customer id -> last sent (ms)
+const MENTION_WHERE = { circle: 'a Village post', comment: 'a comment', lesson: 'a lesson discussion', chat: 'the Living Room chat', prayer: 'the prayer corner' };
+const escHtml = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+async function emailMention(id, fromName, source, snippet) {
+  if (!process.env.RESEND_API_KEY || !process.env.MENTION_FROM) return;
+  if (Date.now() - (_mentionEmailed.get(id) || 0) < MENTION_GAP) return;
+  _mentionEmailed.set(id, Date.now());
+  try {
+    const j = await admin(`query($id:ID!){ customer(id:$id){ firstName defaultEmailAddress{ emailAddress } } }`, { id: `gid://shopify/Customer/${id}` });
+    const to = j.data?.customer?.defaultEmailAddress?.emailAddress;
+    if (!to) throw new Error('no email address: ' + JSON.stringify(j.errors || 'none on file').slice(0, 300));
+    const first = cleanName(j.data.customer.firstName) || 'Villager';
+    const who = cleanName(fromName) || 'A Villager';
+    const where = MENTION_WHERE[source] || 'the Village';
+    const quote = source === 'prayer' ? '' : snippet;      // prayer words stay inside the Village
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.RESEND_API_KEY}` },
+      body: JSON.stringify({
+        from: process.env.MENTION_FROM, to, reply_to: MENTION_REPLY_TO,
+        subject: `${who} mentioned you in the Village`,
+        text: [`Hi ${first},`, '', `${who} mentioned you in ${where}.`, quote ? `\n"${quote}"\n` : '', `Join the conversation: ${VILLAGE_URL}`, '',
+          'You are receiving this because you are a member of the NOVA EssenceIO Village. Reply to this email to turn mention alerts off.'].join('\n'),
+        html: `<div style="background:#FBF2E8;padding:32px 16px;font-family:Jost,Arial,sans-serif;color:#333333"><div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:16px;padding:32px">
+<p style="margin:0 0 16px;font-size:17px">Hi ${escHtml(first)},</p>
+<p style="margin:0 0 20px;font-size:17px;line-height:1.5"><strong>${escHtml(who)}</strong> mentioned you in ${where}.</p>
+${quote ? `<p style="margin:0 0 24px;padding:4px 0 4px 16px;border-left:3px solid #C9A227;font-size:16px;line-height:1.5">${escHtml(quote)}</p>` : ''}
+<a href="${VILLAGE_URL}" style="display:inline-block;background:#3E5A2C;color:#ffffff;text-decoration:none;padding:13px 24px;border-radius:999px;font-size:16px">Join the conversation</a>
+<p style="margin:28px 0 0;font-size:13px;line-height:1.5;color:#666666">You are receiving this because you are a member of the NOVA EssenceIO Village. Reply to this email to turn mention alerts off.</p>
+</div></div>`
+      })
+    });
+    if (!r.ok) throw new Error(`Resend ${r.status}: ${(await r.text()).slice(0, 300)}`);
+  } catch (e) { _mentionEmailed.delete(id); console.error('[mention email]', e.message || e); }
+}
+
 // Finds "@Full Name" tags in text and drops a mention row for each person. Fire-and-forget.
 async function notifyMentions(text, fromGid, fromName, source) {
   try {
@@ -1493,6 +1539,7 @@ async function notifyMentions(text, fromGid, fromName, source) {
       ];
       const errs = await createMetaobject('mention', fields);
       if (errs.length) console.error('[mention]', errs);
+      emailMention(id, fromName, source, snippet);
     }
     MENTIONS = null;
   } catch (e) { console.error('[mention]', e); }
